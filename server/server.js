@@ -1,8 +1,17 @@
+const http = require('http');
 const express = require('express');
 const cors = require('cors');
-const fs = require('fs');
-const path = require('path');
+const { Server } = require('socket.io');
 require('dotenv').config();
+
+const {
+  ANSWERS_LIST,
+  VALID_GUESSES,
+  getRandomWord,
+  isValidWord,
+  getFeedback
+} = require('./wordleEngine');
+const { createRoomManager } = require('./roomManager');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -11,92 +20,7 @@ const PORT = process.env.PORT || 5000;
 app.use(cors());
 app.use(express.json());
 
-// Load word lists from files
-let ANSWERS_LIST = [];
-let VALID_GUESSES = [];
-
-try {
-  // Load valid guesses (the full 14,855-word list from tabatkins/wordle-list)
-  const wordsPath = path.join(__dirname, 'valid_words.txt');
-  if (fs.existsSync(wordsPath)) {
-    VALID_GUESSES = fs
-      .readFileSync(wordsPath, 'utf8')
-      .split('\n')
-      .map(word => word.trim().toUpperCase())
-      .filter(word => word.length === 5 && /^[A-Z]{5}$/.test(word));
-  }
-
-  // Load answer words (curated subset of common words)
-  const answersPath = path.join(__dirname, 'answers.txt');
-  if (fs.existsSync(answersPath)) {
-    ANSWERS_LIST = fs
-      .readFileSync(answersPath, 'utf8')
-      .split('\n')
-      .map(word => word.trim().toUpperCase())
-      .filter(word => word.length === 5 && /^[A-Z]{5}$/.test(word));
-  }
-
-  // Fallback: if no answers file, use valid guesses as answers too
-  if (ANSWERS_LIST.length === 0) {
-    ANSWERS_LIST = VALID_GUESSES;
-  }
-
-  console.log(`Loaded ${ANSWERS_LIST.length} possible answers`);
-  console.log(`Loaded ${VALID_GUESSES.length} valid guesses`);
-} catch (err) {
-  console.error('Error loading word lists:', err);
-}
-
-// Function to get a random word
-function getRandomWord() {
-  if (ANSWERS_LIST.length === 0) {
-    return 'SLATE'; // Fallback if lists don't load
-  }
-  return ANSWERS_LIST[Math.floor(Math.random() * ANSWERS_LIST.length)];
-}
-
-// Build a Set for O(1) lookup and ensure every answer is also a valid guess
-// (NYT Wordle model: answers ⊂ valid guesses)
-const VALID_GUESSES_SET = new Set(VALID_GUESSES);
-for (const word of ANSWERS_LIST) {
-  VALID_GUESSES_SET.add(word);
-}
-
-// Function to check if a word is valid
-function isValidWord(word) {
-  return VALID_GUESSES_SET.has(word.toUpperCase());
-}
-
-// Function to get feedback for a guess
-function getFeedback(guess, answer) {
-  const feedback = ['grey', 'grey', 'grey', 'grey', 'grey'];
-  const answerChars = answer.toUpperCase().split('');
-  const guessChars = guess.toUpperCase().split('');
-
-  // First pass: mark correct positions (green)
-  for (let i = 0; i < 5; i++) {
-    if (guessChars[i] === answerChars[i]) {
-      feedback[i] = 'green';
-      answerChars[i] = null;
-      guessChars[i] = null;
-    }
-  }
-
-  // Second pass: mark wrong positions but correct letters (yellow)
-  for (let i = 0; i < 5; i++) {
-    if (guessChars[i] !== null) {
-      const index = answerChars.indexOf(guessChars[i]);
-      if (index !== -1) {
-        feedback[i] = 'yellow';
-        answerChars[index] = null;
-      }
-    }
-  }
-
-  return feedback;
-}
-
-// Routes
+// Solo REST routes
 app.post('/api/game/start', (req, res) => {
   const word = getRandomWord();
   const gameId = Math.random().toString(36).substring(7);
@@ -104,7 +28,7 @@ app.post('/api/game/start', (req, res) => {
   console.log(`[DEBUG] New game started (${gameId}) - Answer: ${word}`);
   res.json({
     gameId,
-    word: word,
+    word,
     tries: 6
   });
 });
@@ -133,6 +57,197 @@ app.post('/api/game/guess', (req, res) => {
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`Wordle server running on http://localhost:${PORT}`);
-});
+function attachSocketHandlers(io, roomManager) {
+  function handleLeave(socket) {
+    const roomId = socket.data.roomId;
+    if (!roomId) return;
+
+    socket.leave(roomId);
+    socket.data.roomId = null;
+
+    const leaveRes = roomManager.leaveRoom({ roomId, playerId: socket.id });
+    if (leaveRes.roomDeleted) return;
+
+    io.to(roomId).emit('room:state', leaveRes.state);
+    io.to(roomId).emit('room:leaderboard', leaveRes.leaderboard);
+  }
+
+  io.on('connection', (socket) => {
+    socket.on('room:create', (payload = {}, ack) => {
+      try {
+        if (socket.data.roomId) {
+          handleLeave(socket);
+        }
+        const { hostName, word } = payload;
+        const created = roomManager.createRoom({
+          hostId: socket.id,
+          hostName,
+          word
+        });
+        socket.join(created.roomId);
+        socket.data.roomId = created.roomId;
+
+        if (typeof ack === 'function') {
+          ack({
+            ok: true,
+            roomId: created.roomId,
+            playerId: socket.id,
+            state: created.state
+          });
+        }
+      } catch (err) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: err.message });
+        }
+      }
+    });
+
+    socket.on('room:join', (payload = {}, ack) => {
+      try {
+        if (socket.data.roomId) {
+          handleLeave(socket);
+        }
+        const { roomId, playerName } = payload;
+        const joined = roomManager.joinRoom({
+          roomId,
+          playerId: socket.id,
+          playerName
+        });
+        socket.join(joined.roomId);
+        socket.data.roomId = joined.roomId;
+
+        io.to(joined.roomId).emit('room:state', joined.state);
+        if (typeof ack === 'function') {
+          ack({
+            ok: true,
+            roomId: joined.roomId,
+            playerId: socket.id,
+            state: joined.state
+          });
+        }
+      } catch (err) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: err.message });
+        }
+      }
+    });
+
+    socket.on('room:guess', (payload = {}, ack) => {
+      try {
+        const roomId = payload.roomId || socket.data.roomId;
+        const result = roomManager.submitGuess({
+          roomId,
+          playerId: socket.id,
+          guess: payload.guess
+        });
+
+        io.to(roomId).emit('room:leaderboard', result.leaderboard);
+        if (typeof ack === 'function') {
+          ack({ ok: true, result });
+        }
+      } catch (err) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: err.message });
+        }
+      }
+    });
+
+    socket.on('room:ready', (payload = {}, ack) => {
+      try {
+        const roomId = payload.roomId || socket.data.roomId;
+        const readyRes = roomManager.setPlayerReady({
+          roomId,
+          playerId: socket.id,
+          ready: payload.ready !== undefined ? payload.ready : true
+        });
+
+        io.to(roomId).emit('room:state', readyRes.state);
+        io.to(roomId).emit('room:leaderboard', readyRes.leaderboard);
+        if (typeof ack === 'function') {
+          ack({ ok: true, ...readyRes });
+        }
+      } catch (err) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: err.message });
+        }
+      }
+    });
+
+    socket.on('room:nextRoundLobby', (payload = {}, ack) => {
+      try {
+        const roomId = payload.roomId || socket.data.roomId;
+        const lobbyRes = roomManager.enterNextRoundLobby({
+          roomId,
+          playerId: socket.id
+        });
+
+        io.to(roomId).emit('room:state', lobbyRes.state);
+        io.to(roomId).emit('room:leaderboard', lobbyRes.leaderboard);
+        if (typeof ack === 'function') {
+          ack({ ok: true, ...lobbyRes });
+        }
+      } catch (err) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: err.message });
+        }
+      }
+    });
+
+    const handleStartRound = (payload = {}, ack) => {
+      try {
+        const roomId = payload.roomId || socket.data.roomId;
+        const nextRes = roomManager.startRoundByHost({
+          roomId,
+          requesterId: socket.id
+        });
+
+        io.to(roomId).emit('room:roundStarted', {
+          round: nextRes.round,
+          state: nextRes.state
+        });
+        if (typeof ack === 'function') {
+          ack({ ok: true, ...nextRes });
+        }
+      } catch (err) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: err.message });
+        }
+      }
+    };
+
+    socket.on('room:startRound', handleStartRound);
+    socket.on('room:startNextRound', handleStartRound);
+
+    socket.on('room:leave', (ack) => {
+      handleLeave(socket);
+      if (typeof ack === 'function') {
+        ack({ ok: true });
+      }
+    });
+
+    socket.on('disconnect', () => {
+      handleLeave(socket);
+    });
+  });
+}
+
+function createAppServer() {
+  const httpServer = http.createServer(app);
+  const io = new Server(httpServer, {
+    cors: { origin: '*' }
+  });
+  const roomManager = createRoomManager();
+  attachSocketHandlers(io, roomManager);
+  return { httpServer, io, roomManager };
+}
+
+if (require.main === module) {
+  console.log(`Loaded ${ANSWERS_LIST.length} possible answers`);
+  console.log(`Loaded ${VALID_GUESSES.length} valid guesses`);
+  const { httpServer } = createAppServer();
+  httpServer.listen(PORT, () => {
+    console.log(`Wordle server running on http://localhost:${PORT}`);
+  });
+}
+
+module.exports = { app, createAppServer };
