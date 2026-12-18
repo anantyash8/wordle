@@ -1,7 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { io } from 'socket.io-client';
+import FriendsModal from './components/FriendsModal';
+import RoomLobbyModal from './components/RoomLobbyModal';
+import LeaderboardModal from './components/LeaderboardModal';
 import './index.css';
 
 const THEME_STORAGE_KEY = 'wordle-theme';
+const SERVER_URL = process.env.REACT_APP_SERVER_URL || 'http://localhost:5000';
 
 function getStoredTheme() {
   try {
@@ -19,6 +24,12 @@ function getSystemTheme() {
   return 'light';
 }
 
+function getRoomCodeFromUrl() {
+  if (typeof window === 'undefined') return '';
+  const params = new URLSearchParams(window.location.search);
+  return (params.get('room') || '').trim().toUpperCase();
+}
+
 function App() {
   const [word, setWord] = useState('');
   const [guesses, setGuesses] = useState([]);
@@ -34,6 +45,22 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [keyboardStates, setKeyboardStates] = useState({});
   const [theme, setTheme] = useState(() => getStoredTheme() || getSystemTheme());
+
+  // Multiplayer state
+  const [friendsModalOpen, setFriendsModalOpen] = useState(() => Boolean(getRoomCodeFromUrl()));
+  const [friendsModalMode, setFriendsModalMode] = useState(() =>
+    getRoomCodeFromUrl() ? 'join' : 'create'
+  );
+  const [initialRoomCode, setInitialRoomCode] = useState(() => getRoomCodeFromUrl());
+  const [roomBusy, setRoomBusy] = useState(false);
+  const [roomError, setRoomError] = useState('');
+  const [roomState, setRoomState] = useState(null);
+  const [playerId, setPlayerId] = useState(null);
+  const [leaderboard, setLeaderboard] = useState([]);
+  const [isReadyForNextRound, setIsReadyForNextRound] = useState(false);
+  const [inPostRoundLobby, setInPostRoundLobby] = useState(false);
+
+  const socketRef = useRef(null);
   const toastTimersRef = useRef({ fade: null, clear: null, shake: null, modal: null });
 
   const clearToastTimers = () => {
@@ -96,6 +123,16 @@ function App() {
     return () => mediaQuery.removeListener(handleSystemThemeChange);
   }, []);
 
+  // Cleanup socket on unmount
+  useEffect(() => {
+    return () => {
+      if (socketRef.current) {
+        socketRef.current.disconnect();
+        socketRef.current = null;
+      }
+    };
+  }, []);
+
   const toggleTheme = (e) => {
     const nextTheme = theme === 'dark' ? 'light' : 'dark';
     setTheme(nextTheme);
@@ -109,7 +146,7 @@ function App() {
     }
   };
 
-  // Start a new game
+  // Start a new solo game on initial load
   useEffect(() => {
     startNewGame();
   }, []);
@@ -118,27 +155,33 @@ function App() {
   useEffect(() => {
     window.addEventListener('keydown', handleKeyPress);
     return () => window.removeEventListener('keydown', handleKeyPress);
-  }, [gameOver, loading, currentGuess, guesses, feedback, word]);
+  }, [gameOver, loading, currentGuess, guesses, feedback, word, friendsModalOpen, roomState]);
+
+  const resetBoardForRound = () => {
+    setGuesses([]);
+    setFeedback([]);
+    setCurrentGuess('');
+    setTriesLeft(6);
+    setGameOver(false);
+    setWon(false);
+    clearToastTimers();
+    setToast({ message: '', fading: false });
+    setShakeRow(false);
+    setShowModal(false);
+    setKeyboardStates({});
+    setIsReadyForNextRound(false);
+    setInPostRoundLobby(false);
+  };
 
   const startNewGame = async () => {
     try {
       setLoading(true);
-      const response = await fetch('http://localhost:5000/api/game/start', {
+      const response = await fetch(`${SERVER_URL}/api/game/start`, {
         method: 'POST'
       });
       const data = await response.json();
       setWord(data.word);
-      setGuesses([]);
-      setFeedback([]);
-      setCurrentGuess('');
-      setTriesLeft(5);
-      setGameOver(false);
-      setWon(false);
-      clearToastTimers();
-      setToast({ message: '', fading: false });
-      setShakeRow(false);
-      setShowModal(false);
-      setKeyboardStates({});
+      resetBoardForRound();
     } catch (err) {
       showToast('Unable to connect to server (port 5000)');
     } finally {
@@ -146,11 +189,177 @@ function App() {
     }
   };
 
+  const ensureSocket = () => {
+    if (socketRef.current) return socketRef.current;
+
+    const socket = io(SERVER_URL);
+    socket.on('room:state', (nextState) => {
+      setRoomState(nextState);
+      if (nextState && nextState.players) {
+        setLeaderboard(nextState.players);
+      }
+    });
+
+    socket.on('room:leaderboard', (nextLeaderboard) => {
+      setLeaderboard(nextLeaderboard || []);
+    });
+
+    socket.on('room:roundStarted', (payload) => {
+      setWord('');
+      resetBoardForRound();
+      if (payload && payload.state) {
+        setRoomState(payload.state);
+        setLeaderboard(payload.state.players || []);
+      }
+      if (payload && payload.round) {
+        showToast(`Round ${payload.round} started!`);
+      }
+    });
+
+    socketRef.current = socket;
+    return socket;
+  };
+
+  const syncRoomUrl = (roomId) => {
+    if (typeof window === 'undefined' || !window.history) return;
+    const url = roomId ? `${window.location.pathname}?room=${roomId}` : window.location.pathname;
+    window.history.replaceState({}, '', url);
+  };
+
+  const handleCreateRoom = (hostName) => {
+    setRoomBusy(true);
+    setRoomError('');
+    const socket = ensureSocket();
+
+    socket.emit('room:create', { hostName }, (res) => {
+      setRoomBusy(false);
+      if (!res || !res.ok) {
+        setRoomError((res && res.error) || 'Failed to create room');
+        return;
+      }
+
+      setWord('');
+      resetBoardForRound();
+      setRoomState(res.state);
+      setPlayerId(res.playerId);
+      setLeaderboard(res.state.players || []);
+      setFriendsModalOpen(false);
+      syncRoomUrl(res.roomId);
+      showToast(`Room ${res.roomId} created!`);
+    });
+  };
+
+  const handleJoinRoom = (roomId, playerName) => {
+    setRoomBusy(true);
+    setRoomError('');
+    const socket = ensureSocket();
+
+    socket.emit('room:join', { roomId, playerName }, (res) => {
+      setRoomBusy(false);
+      if (!res || !res.ok) {
+        setRoomError((res && res.error) || 'Failed to join room');
+        return;
+      }
+
+      setWord('');
+      resetBoardForRound();
+      setRoomState(res.state);
+      setPlayerId(res.playerId);
+      setLeaderboard(res.state.players || []);
+      setFriendsModalOpen(false);
+      syncRoomUrl(res.roomId);
+      showToast(`Joined room ${res.roomId}!`);
+    });
+  };
+
+  const handleLeaveRoom = () => {
+    if (socketRef.current) {
+      socketRef.current.emit('room:leave', () => {});
+      socketRef.current.disconnect();
+      socketRef.current = null;
+    }
+    setRoomState(null);
+    setPlayerId(null);
+    setLeaderboard([]);
+    setInPostRoundLobby(false);
+    setInitialRoomCode('');
+    syncRoomUrl('');
+    startNewGame();
+  };
+
+  const handleCopyRoomId = async () => {
+    if (!roomState) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(roomState.roomId);
+      }
+      showToast(`Room ID ${roomState.roomId} copied!`);
+    } catch {
+      showToast(`Room ID: ${roomState.roomId}`);
+    }
+  };
+
+  const handleCopyInvite = async () => {
+    if (!roomState) return;
+    const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${roomState.roomId}`;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(inviteUrl);
+      }
+      showToast('Invite link copied!');
+    } catch {
+      showToast(`Room ID: ${roomState.roomId}`);
+    }
+  };
+
+  const handleGoToNextRoundLobby = () => {
+    if (!roomState || !socketRef.current) return;
+
+    socketRef.current.emit('room:nextRoundLobby', { roomId: roomState.roomId }, (res) => {
+      if (!res || !res.ok) {
+        showToast((res && res.error) || 'Unable to enter next round lobby');
+        return;
+      }
+      setShowModal(false);
+      setInPostRoundLobby(true);
+      setIsReadyForNextRound(Boolean(res.player && res.player.readyForNextRound));
+      if (res.state) setRoomState(res.state);
+      if (res.leaderboard) setLeaderboard(res.leaderboard);
+    });
+  };
+
+  const handleToggleReady = (nextReady) => {
+    if (!roomState || !socketRef.current) return;
+
+    socketRef.current.emit(
+      'room:ready',
+      { roomId: roomState.roomId, ready: nextReady },
+      (res) => {
+        if (!res || !res.ok) {
+          showToast((res && res.error) || 'Unable to update ready status');
+          return;
+        }
+        setIsReadyForNextRound(Boolean(nextReady));
+        if (res.state) setRoomState(res.state);
+        if (res.leaderboard) setLeaderboard(res.leaderboard);
+      }
+    );
+  };
+
+  const handleStartRound = () => {
+    if (!roomState || !socketRef.current) return;
+
+    socketRef.current.emit('room:startRound', { roomId: roomState.roomId }, (res) => {
+      if (!res || !res.ok) {
+        showToast((res && res.error) || 'Waiting for all players to be ready');
+      }
+    });
+  };
+
   const updateKeyboardStates = (currentGuessText, newFeedback) => {
     const newStates = { ...keyboardStates };
     newFeedback.forEach((status, index) => {
       const letter = currentGuessText[index];
-      // Only update if the new status is "better" (green > yellow > grey)
       const statusRank = { green: 3, yellow: 2, grey: 1 };
       if (!newStates[letter] || statusRank[status] > statusRank[newStates[letter]]) {
         newStates[letter] = status;
@@ -171,8 +380,49 @@ function App() {
       return;
     }
 
+    // Multiplayer guess via Socket.IO
+    if (roomState && socketRef.current) {
+      socketRef.current.emit(
+        'room:guess',
+        { roomId: roomState.roomId, guess: normalizedGuess },
+        (res) => {
+          if (!res || !res.ok) {
+            showToast((res && res.error) || 'Not in word list', true);
+            return;
+          }
+
+          const { result } = res;
+          const newGuesses = [...guesses, result.guess];
+          const newFeedback = [...feedback, result.feedback];
+
+          setGuesses(newGuesses);
+          setFeedback(newFeedback);
+          updateKeyboardStates(result.guess, result.feedback);
+          setCurrentGuess('');
+          if (result.leaderboard) {
+            setLeaderboard(result.leaderboard);
+          }
+
+          if (result.finished) {
+            setWon(result.won);
+            setGameOver(true);
+            if (result.word) {
+              setWord(result.word);
+            }
+            toastTimersRef.current.modal = setTimeout(() => {
+              setShowModal(true);
+            }, 950);
+          } else {
+            setTriesLeft(6 - newGuesses.length);
+          }
+        }
+      );
+      return;
+    }
+
+    // Solo guess via REST API
     try {
-      const response = await fetch('http://localhost:5000/api/game/guess', {
+      const response = await fetch(`${SERVER_URL}/api/game/guess`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
@@ -190,12 +440,12 @@ function App() {
       }
 
       const data = await response.json();
-      const newGuesses = [...guesses, currentGuess.toUpperCase()];
+      const newGuesses = [...guesses, normalizedGuess];
       const newFeedback = [...feedback, data.feedback];
 
       setGuesses(newGuesses);
       setFeedback(newFeedback);
-      updateKeyboardStates(currentGuess.toUpperCase(), data.feedback);
+      updateKeyboardStates(normalizedGuess, data.feedback);
       setCurrentGuess('');
 
       if (data.isCorrect) {
@@ -219,9 +469,14 @@ function App() {
     }
   };
 
+  const isLobbyOpen = Boolean(
+    roomState && (roomState.status === 'lobby' || !roomState.status || inPostRoundLobby)
+  );
+
   const handleKeyPress = (e) => {
-    if (gameOver || loading) return;
+    if (gameOver || loading || friendsModalOpen || isLobbyOpen) return;
     if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
 
     if (e.key === 'Enter') {
       handleGuess();
@@ -233,7 +488,7 @@ function App() {
   };
 
   const handleKeyboardClick = (letter) => {
-    if (gameOver || loading) return;
+    if (gameOver || loading || friendsModalOpen || isLobbyOpen) return;
 
     if (letter === 'Backspace') {
       setCurrentGuess(prev => prev.slice(0, -1));
@@ -271,10 +526,8 @@ function App() {
     const rows = [];
     for (let i = 0; i < 6; i++) {
       if (i < guesses.length) {
-        // Render guesses that have been made
         rows.push(renderGuessRow(i));
       } else if (i === guesses.length) {
-        // Render current guess row
         rows.push(
           <div key={i} className={`guess-row${shakeRow ? ' shake' : ''}`}>
             {currentGuess.split('').map((letter, letterIndex) => (
@@ -289,7 +542,6 @@ function App() {
           </div>
         );
       } else {
-        // Render empty rows
         rows.push(
           <div key={i} className="guess-row">
             {[0, 1, 2, 3, 4].map((letterIndex) => (
@@ -353,35 +605,59 @@ function App() {
   return (
     <div className="app-container">
       <header className="game-header">
-        <div className="header-spacer" aria-hidden="true" />
+        <div className="header-left" />
         <h1>Wordle</h1>
-        <button
-          type="button"
-          className="theme-toggle"
-          onClick={toggleTheme}
-          aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-          aria-pressed={theme === 'dark'}
-          title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-        >
-          {theme === 'dark' ? (
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="5" />
-              <line x1="12" y1="1" x2="12" y2="3" />
-              <line x1="12" y1="21" x2="12" y2="23" />
-              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
-              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
-              <line x1="1" y1="12" x2="3" y2="12" />
-              <line x1="21" y1="12" x2="23" y2="12" />
-              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
-              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
-            </svg>
+        <div className="header-actions">
+          {roomState ? (
+            <button
+              type="button"
+              className="friends-button leave-header-button"
+              onClick={handleLeaveRoom}
+            >
+              Leave Room
+            </button>
           ) : (
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-            </svg>
+            <button
+              type="button"
+              className="friends-button"
+              onClick={(e) => {
+                setRoomError('');
+                setFriendsModalMode('create');
+                setFriendsModalOpen(true);
+                e.currentTarget.blur();
+              }}
+            >
+              Play with Friends
+            </button>
           )}
-          <span className="theme-toggle-label">{theme === 'dark' ? 'Light' : 'Dark'}</span>
-        </button>
+          <button
+            type="button"
+            className="theme-toggle"
+            onClick={toggleTheme}
+            aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            aria-pressed={theme === 'dark'}
+            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+          >
+            {theme === 'dark' ? (
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="5" />
+                <line x1="12" y1="1" x2="12" y2="3" />
+                <line x1="12" y1="21" x2="12" y2="23" />
+                <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+                <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+                <line x1="1" y1="12" x2="3" y2="12" />
+                <line x1="21" y1="12" x2="23" y2="12" />
+                <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+                <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            )}
+            <span className="theme-toggle-label">{theme === 'dark' ? 'Light' : 'Dark'}</span>
+          </button>
+        </div>
       </header>
 
       {toast.message && (
@@ -404,16 +680,67 @@ function App() {
         {renderKeyboard()}
       </footer>
 
-      {showModal && (
-        <div className="modal">
-          <div className="modal-content">
-            <h2>{won ? '🎉 You Won!' : '😢 Game Over'}</h2>
-            <p>{modalMessage}</p>
-            <button className="modal-button" onClick={handleRestart}>
-              Play Again
-            </button>
+      <FriendsModal
+        isOpen={friendsModalOpen}
+        onClose={() => {
+          setFriendsModalOpen(false);
+          setRoomError('');
+          if (!roomState && getRoomCodeFromUrl()) {
+            syncRoomUrl('');
+          }
+        }}
+        initialMode={friendsModalMode}
+        initialRoomCode={initialRoomCode}
+        onCreateRoom={handleCreateRoom}
+        onJoinRoom={handleJoinRoom}
+        busy={roomBusy}
+        error={roomError}
+      />
+
+      <RoomLobbyModal
+        isOpen={isLobbyOpen}
+        roomId={roomState ? roomState.roomId : ''}
+        round={roomState ? roomState.round : 1}
+        isNextRound={inPostRoundLobby}
+        hostId={roomState ? roomState.hostId : ''}
+        allReady={Boolean(roomState && roomState.allReady)}
+        players={roomState ? roomState.players : []}
+        currentPlayerId={playerId}
+        isHost={Boolean(roomState && playerId === roomState.hostId)}
+        isReady={isReadyForNextRound}
+        onToggleReady={handleToggleReady}
+        onStartRound={handleStartRound}
+        onCopyRoomId={handleCopyRoomId}
+        onCopyInvite={handleCopyInvite}
+        onLeaveRoom={handleLeaveRoom}
+      />
+
+      {showModal && roomState && !isLobbyOpen ? (
+        <LeaderboardModal
+          isOpen={showModal}
+          won={won}
+          revealedWord={word}
+          round={roomState.round}
+          roomId={roomState.roomId}
+          hostId={roomState.hostId}
+          players={leaderboard}
+          currentPlayerId={playerId}
+          onNextRound={handleGoToNextRoundLobby}
+          onCopyInvite={handleCopyInvite}
+          onLeaveRoom={handleLeaveRoom}
+        />
+      ) : (
+        showModal && (
+          <div className="modal">
+            <div className="modal-content">
+              <h2>{won ? '🎉 You Won!' : '😢 Game Over'}</h2>
+              <p>{modalMessage}</p>
+              <button className="modal-button" onClick={handleRestart}>
+                Play Again
+              </button>
+            </div>
           </div>
-        </div>
+        )
       )}
     </div>
   );
