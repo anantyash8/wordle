@@ -4,6 +4,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node server/server.js",
+    "build": "cd client && npm install && npm run build",
     "dev": "concurrently \"npm run server\" \"npm run client\"",
     "server": "node server/server.js",
     "client": "cd client && npm start",

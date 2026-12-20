@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const http = require('http');
 const express = require('express');
 const cors = require('cors');
@@ -56,6 +58,22 @@ app.post('/api/game/guess', (req, res) => {
     isCorrect
   });
 });
+
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true });
+});
+
+const clientBuildPath = path.join(__dirname, '../client/build');
+if (fs.existsSync(clientBuildPath)) {
+  app.use(express.static(clientBuildPath));
+
+  app.get('/{*splat}', (req, res) => {
+    if (req.path.startsWith('/api')) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+    return res.sendFile(path.join(clientBuildPath, 'index.html'));
+  });
+}
 
 function attachSocketHandlers(io, roomManager) {
   function handleLeave(socket) {

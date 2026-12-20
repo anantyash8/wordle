@@ -6,7 +6,11 @@ import LeaderboardModal from './components/LeaderboardModal';
 import './index.css';
 
 const THEME_STORAGE_KEY = 'wordle-theme';
-const SERVER_URL = process.env.REACT_APP_SERVER_URL || 'http://localhost:5000';
+const SERVER_URL =
+  process.env.REACT_APP_SERVER_URL ||
+  (process.env.NODE_ENV === 'production'
+    ? window.location.origin
+    : 'http://localhost:5000');
 
 function getStoredTheme() {
   try {
@@ -183,7 +187,7 @@ function App() {
       setWord(data.word);
       resetBoardForRound();
     } catch (err) {
-      showToast('Unable to connect to server (port 5000)');
+      showToast('Unable to connect to server. Please try again in a moment.');
     } finally {
       setLoading(false);
     }
